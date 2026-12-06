@@ -1,0 +1,9 @@
+[Unit]
+Description=Zenit Kernel Updater
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# --yes: bez pytania (w usłudze nie ma terminala); --reboot nie jest tu włączony celowo
+ExecStart=/usr/local/bin/kernel-updater --yes
