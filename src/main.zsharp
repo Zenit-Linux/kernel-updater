@@ -1,0 +1,425 @@
+#!/usr/bin/env zsi
+##
+ * Kernel Updater — aktualizator jądra Zenit Linux (tylko dla Zenit Kernel; baza: openSUSE).
+ *
+ * Działanie:
+ *   1. pobiera config.toml z repozytorium Zenit-Linux/Zenit-Kernel i odczytuje z niego wersję,
+ *   2. porównuje ją z `uname -r`,
+ *   3. gdy jest nowsza: pobiera
+ *        https://github.com/Zenit-Linux/Zenit-Kernel/releases/download/<wersja>/Zenit-Kernel.rpm
+ *      sprawdza plik (rpm, architektura, opcjonalnie sha256), robi migawkę snappera i instaluje przez zypper.
+ *
+ * Kody wyjścia: 0 = ok / aktualne, 1 = błąd, 2 = zły argument, 10 = jest nowsza wersja (tylko z --check).
+ *
+ * Uruchomienie:  zsi src/main.zsharp --check
+ *                sudo zsi src/main.zsharp
+ *                zsc build src/main.zsharp -o kernel-updater
+##
+
+import Std.Os;
+import Std.Sh;
+import Std.Net;
+import Std.Toml;
+import Std.Args;
+import Std.Suse;
+import Std.Regex;
+
+# ───────────────────────── stałe ─────────────────────────
+
+func appVersion() { return "0.1.0"; }
+
+# Uwaga: adres z przeglądarki (github.com/.../blob/main/config.toml) zwraca HTML, a nie plik — potrzebny jest „raw”.
+func defaultConfigUrl() { return "https://raw.githubusercontent.com/Zenit-Linux/Zenit-Kernel/main/config.toml"; }
+
+func releaseBase() { return "https://github.com/Zenit-Linux/Zenit-Kernel/releases/download"; }
+
+func rpmFileName() { return "Zenit-Kernel.rpm"; }
+
+func stateDir() { return "/var/lib/zenit-kernel-updater"; }
+
+func stateFile() { return stateDir() . "/installed-version"; }
+
+func releaseUrl($version) { return releaseBase() . "/" . $version . "/" . rpmFileName(); }
+
+# ───────────────────────── porównywanie wersji (jak rpmvercmp) ─────────────────────────
+
+# Dzieli wersję na segmenty: ciągi cyfr albo ciągi liter; reszta znaków to separatory.
+func versionTokens($s) {
+    $out = [];
+    $n = strlen($s);
+    $i = 0;
+    while ($i < $n) {
+        $c = substr($s, $i, 1);
+        if (is_digit($c)) {
+            $j = $i;
+            while ($j < $n && is_digit(substr($s, $j, 1))) { $j++; }
+            $out[] = substr($s, $i, $j - $i);
+            $i = $j;
+        } else if (is_alpha($c)) {
+            $j = $i;
+            while ($j < $n && is_alpha(substr($s, $j, 1))) { $j++; }
+            $out[] = substr($s, $i, $j - $i);
+            $i = $j;
+        } else {
+            $i++;
+        }
+    }
+    return $out;
+}
+
+func stripLeadingZeros($d) {
+    $n = strlen($d);
+    $i = 0;
+    while ($i < $n - 1 && substr($d, $i, 1) === "0") { $i++; }
+    return substr($d, $i, $n - $i);
+}
+
+func compareNumbers($a, $b) {
+    $a = stripLeadingZeros($a);
+    $b = stripLeadingZeros($b);
+    if (strlen($a) !== strlen($b)) { return strlen($a) < strlen($b) ? -1 : 1; }
+    return compareLetters($a, $b);
+}
+
+func compareLetters($a, $b) {
+    $na = strlen($a);
+    $nb = strlen($b);
+    $n = $na < $nb ? $na : $nb;
+    for ($i = 0; $i < $n; $i++) {
+        $x = ord(substr($a, $i, 1));
+        $y = ord(substr($b, $i, 1));
+        if ($x !== $y) { return $x < $y ? -1 : 1; }
+    }
+    if ($na === $nb) { return 0; }
+    return $na < $nb ? -1 : 1;
+}
+
+##
+ * Zwraca -1, 0 albo 1. Liczby porównywane liczbowo (6.12.10 > 6.12.9), liczba > litery,
+ * a gdy jedna wersja jest przedłużeniem drugiej, dłuższa jest nowsza.
+##
+func versionCompare($a, $b) {
+    $ta = versionTokens($a);
+    $tb = versionTokens($b);
+    $na = count($ta);
+    $nb = count($tb);
+    $n = $na < $nb ? $na : $nb;
+    for ($i = 0; $i < $n; $i++) {
+        $x = $ta[$i];
+        $y = $tb[$i];
+        $dx = is_digit(substr($x, 0, 1));
+        $dy = is_digit(substr($y, 0, 1));
+        $c = 0;
+        if ($dx && $dy) { $c = compareNumbers($x, $y); }
+        else if (!$dx && !$dy) { $c = compareLetters($x, $y); }
+        else { $c = $dx ? 1 : -1; }
+        if ($c !== 0) { return $c; }
+    }
+    if ($na === $nb) { return 0; }
+    return $na < $nb ? -1 : 1;
+}
+
+# „v6.12.5” -> „6.12.5” (tylko do porównań; w adresie pobierania zostaje wersja dokładnie z config.toml)
+func comparableVersion($v) {
+    $v = trim($v);
+    if (strlen($v) > 1 && lower(substr($v, 0, 1)) === "v" && is_digit(substr($v, 1, 1))) { return substr($v, 1, strlen($v) - 1); }
+    return $v;
+}
+
+# ───────────────────────── config.toml ─────────────────────────
+
+# Wersja trafia do adresu URL i nazw plików, więc dopuszczamy tylko bezpieczne znaki.
+func isSafeVersion($v) {
+    return strlen($v) > 0 && strlen($v) <= 64 && Regex.fullMatch("[0-9A-Za-z][0-9A-Za-z._+~-]*", $v);
+}
+
+func scalarText($v) {
+    if ($v === null || is_array($v)) { return null; }
+    return trim(strval($v));
+}
+
+func lookupKey($table, $keys) {
+    foreach ($keys as $k) {
+        if (has_key($table, $k)) {
+            $t = scalarText($table[$k]);
+            if ($t !== null && $t !== "") { return $t; }
+        }
+    }
+    return null;
+}
+
+# Szuka klucza na najwyższym poziomie, a potem w każdej tabeli pierwszego poziomu ([kernel], [package] itp.).
+func lookupAnywhere($cfg, $keys) {
+    $v = lookupKey($cfg, $keys);
+    if ($v !== null) { return $v; }
+    foreach ($cfg as $name => $sub) {
+        if (is_array($sub)) {
+            $v = lookupKey($sub, $keys);
+            if ($v !== null) { return $v; }
+        }
+    }
+    return null;
+}
+
+func versionKeys() { return ["version", "kernel_version", "kernel-version", "release", "tag"]; }
+
+func userAgent() { return "zenit-kernel-updater/" . appVersion(); }
+
+func fetchViaNet($url) {
+    $r = Net.get($url, ["timeout" => 20000, "headers" => ["User-Agent" => userAgent()]]);
+    if ($r["status"] !== 200) { throw new Exception("HTTP " . $r["status"] . " " . $r["reason"] . " (" . $url . ")"); }
+    return $r["body"];
+}
+
+# Najpierw Std.Net (HTTPS wymaga libssl), a gdy zawiedzie — curl.
+func fetchText($url) {
+    try {
+        return fetchViaNet($url);
+    } catch (Exception $e) {
+        if (Os.which("curl") === null) { throw $e; }
+        $r = Sh.run("curl", ["-fsSL", "--max-time", "30", "-A", userAgent(), $url]);
+        if (!$r["ok"]) { throw new Exception("nie udało się pobrać " . $url . ": " . $e->getMessage()); }
+        return $r["stdout"];
+    }
+}
+
+##
+ * Pobiera i parsuje config.toml. Zwraca ["version" => tekst, "sha256" => tekst|null].
+##
+func fetchRemote($configUrl) {
+    $cfg = Toml.decode(fetchText($configUrl));
+    $v = lookupAnywhere($cfg, versionKeys());
+    if ($v === null) { throw new Exception("w config.toml nie znaleziono klucza z wersją (szukane: " . join(versionKeys(), ", ") . ")"); }
+    if (!isSafeVersion($v)) { throw new Exception("niepoprawna wersja w config.toml: " . $v); }
+    return ["version" => $v, "sha256" => lookupAnywhere($cfg, ["sha256", "sha256sum", "checksum"])];
+}
+
+# ───────────────────────── stan lokalny ─────────────────────────
+
+# Wersja zainstalowana przez ten program (uname -r zmieni się dopiero po restarcie).
+func readInstalledState() {
+    if (!Os.isFile(stateFile())) { return null; }
+    $t = trim(Os.readFile(stateFile()));
+    return $t === "" ? null : $t;
+}
+
+func writeInstalledState($version) {
+    Os.mkdir(stateDir());
+    Os.writeFile(stateFile(), $version . "\n");
+    return null;
+}
+
+# ───────────────────────── pobieranie i weryfikacja ─────────────────────────
+
+# Plik RPM jest duży, więc nie trzymamy go w pamięci procesu — pobiera curl (albo wget) z paskiem postępu.
+func downloadFile($url, $dest) {
+    $code = 1;
+    if (Os.which("curl") !== null) {
+        $code = Sh.interactive("curl", ["-fL", "--retry", "3", "--connect-timeout", "20", "-A", userAgent(), "-o", $dest, $url]);
+    } else if (Os.which("wget") !== null) {
+        $code = Sh.interactive("wget", ["-O", $dest, $url]);
+    } else {
+        throw new Exception("potrzebny jest curl albo wget");
+    }
+    if ($code !== 0) {
+        throw new Exception("pobieranie nie powiodło się (kod " . $code . "); czy wydanie istnieje? " . $url);
+    }
+    if (!Os.isFile($dest) || Os.size($dest) === 0) { throw new Exception("pobrany plik jest pusty"); }
+    return null;
+}
+
+##
+ * Czyta nagłówek RPM: ["name", "version", "arch"]. Rzuca wyjątek, gdy to nie jest poprawny RPM.
+##
+func rpmHeader($path) {
+    $r = Sh.run("rpm", ["-qp", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}", $path]);
+    if (!$r["ok"]) { throw new Exception("to nie jest poprawny plik RPM: " . trim($r["stderr"])); }
+    $p = split(trim($r["stdout"]), "\t");
+    if (count($p) < 3) { throw new Exception("nie udało się odczytać nagłówka RPM"); }
+    return ["name" => $p[0], "version" => $p[1], "arch" => $p[2]];
+}
+
+func verifySha256($path, $expected) {
+    $r = Sh.run("sha256sum", [$path]);
+    if (!$r["ok"]) { throw new Exception("sha256sum: " . trim($r["stderr"])); }
+    $cols = Sh.fields($r["stdout"], 2);
+    if (count($cols) < 1) { throw new Exception("sha256sum: puste wyjście"); }
+    $got = lower($cols[0]);
+    if ($got !== lower(trim($expected))) {
+        throw new Exception("suma SHA-256 się nie zgadza (oczekiwano " . lower(trim($expected)) . ", jest " . $got . ")");
+    }
+    return null;
+}
+
+# ───────────────────────── instalacja ─────────────────────────
+
+func makeSnapshot($version) {
+    if (Os.which("snapper") === null) { return null; }
+    try {
+        $n = Suse.snapshotCreate("kernel-updater: przed instalacją Zenit Kernel " . $version, ["cleanup" => "number"]);
+        Sh.success("migawka snappera #" . $n);
+    } catch (Exception $e) {
+        Sh.warn("nie utworzono migawki snappera: " . $e->getMessage());
+    }
+    return null;
+}
+
+# zypper z postępem na żywo. 0, 102 i 103 to sukces (kody informacyjne: potrzebny restart).
+func installRpm($rpm, $allowUnsigned) {
+    $a = ["--non-interactive"];
+    if ($allowUnsigned) { $a[] = "--allow-unsigned-rpm"; }
+    $a[] = "install";
+    $a[] = "--auto-agree-with-licenses";
+    $a[] = "--";
+    $a[] = $rpm;
+    $code = Sh.interactive("zypper", $a);
+    if ($code === 0 || $code === 102 || $code === 103) { return null; }
+    if ($code === 107) {
+        throw new Exception("zypper: skrypt pakietu RPM zakończył się błędem (kod 107) — sprawdź initrd i GRUB przed restartem");
+    }
+    throw new Exception("zypper install zakończył się kodem " . $code);
+}
+
+# Całość od pobrania do instalacji; $dir to katalog tymczasowy sprzątany przez wywołującego.
+func downloadAndInstall($dir, $remote, $o) {
+    $version = $remote["version"];
+    $url = releaseUrl($version);
+    $rpm = $dir . "/" . rpmFileName();
+
+    Sh.step("Pobieranie " . $url);
+    downloadFile($url, $rpm);
+
+    $h = rpmHeader($rpm);
+    Sh.info("pakiet: " . $h["name"] . " " . $h["version"] . " (" . $h["arch"] . ")");
+    $machine = Suse.arch();
+    if ($h["arch"] !== "noarch" && $h["arch"] !== $machine) {
+        throw new Exception("architektura pakietu (" . $h["arch"] . ") nie pasuje do systemu (" . $machine . ")");
+    }
+    if ($remote["sha256"] !== null) {
+        verifySha256($rpm, $remote["sha256"]);
+        Sh.success("suma SHA-256 zgodna z config.toml");
+    } else {
+        Sh.warn("config.toml nie zawiera sha256 — pomijam sprawdzanie sumy");
+    }
+
+    if (!$o["no-snapshot"]) { makeSnapshot($version); }
+
+    Sh.step("Instalacja przez zypper");
+    installRpm($rpm, $o["allow-unsigned"]);
+    writeInstalledState($version);
+    return 0;
+}
+
+# ───────────────────────── program ─────────────────────────
+
+func optionSpec() {
+    return [
+        "name" => "kernel-updater",
+        "version" => appVersion(),
+        "summary" => "Aktualizuje jądro Zenit Linux, gdy w repozytorium Zenit-Kernel jest nowsza wersja niż uname -r.",
+        "options" => [
+            ["long" => "check", "short" => "c", "flag" => true, "help" => "tylko sprawdź (kod wyjścia 10 = jest aktualizacja)"],
+            ["long" => "yes", "short" => "y", "flag" => true, "help" => "nie pytaj o potwierdzenie"],
+            ["long" => "force", "short" => "f", "flag" => true, "help" => "instaluj nawet gdy wersja wygląda na aktualną"],
+            ["long" => "dry-run", "short" => "n", "flag" => true, "help" => "pokaż, co zostałoby zrobione, bez zmian w systemie"],
+            ["long" => "allow-unsigned", "flag" => true, "help" => "zezwól na niepodpisany RPM (zypper --allow-unsigned-rpm)"],
+            ["long" => "no-snapshot", "flag" => true, "help" => "nie twórz migawki snappera przed instalacją"],
+            ["long" => "reboot", "flag" => true, "help" => "zrestartuj system po udanej instalacji"],
+            ["long" => "config-url", "value" => "URL", "default" => defaultConfigUrl(), "help" => "adres surowego config.toml"]
+        ]
+    ];
+}
+
+func kernelUpdaterMain() {
+    $spec = optionSpec();
+    $parsed = null;
+    try {
+        $parsed = Args.parse($spec);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        eecho(Args.usage($spec));
+        return 2;
+    }
+    if ($parsed["help"]) { echo Args.usage($spec); return 0; }
+    if ($parsed["version"]) { echo "kernel-updater " . appVersion(); return 0; }
+    $o = $parsed["opts"];
+
+    $configUrl = $o["config-url"];
+    if (!starts_with($configUrl, "https://") && !starts_with($configUrl, "http://")) {
+        Sh.error("--config-url musi zaczynać się od http:// albo https://");
+        return 2;
+    }
+    if ($o["yes"]) { Os.setEnv("SH_YES", "1"); }
+
+    Sh.step("Sprawdzanie wersji jądra Zenit");
+    $local = "";
+    $remote = null;
+    try {
+        $local = Sh.out("uname", ["-r"]);
+        $remote = fetchRemote($configUrl);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+    $version = $remote["version"];
+    Sh.info("uruchomione jądro (uname -r): " . $local);
+    Sh.info("najnowsze w config.toml:      " . $version);
+
+    $wanted = comparableVersion($version);
+    $upToDate = versionCompare($local, $wanted) >= 0;
+    $state = readInstalledState();
+    $pending = $state !== null && versionCompare(comparableVersion($state), $wanted) === 0;
+
+    if (!$o["force"]) {
+        if ($upToDate) { Sh.success("jądro jest aktualne"); return 0; }
+        if ($pending) { Sh.success("wersja " . $version . " jest już zainstalowana — zrestartuj system, by ją uruchomić"); return 0; }
+    }
+
+    Sh.info("dostępna nowa wersja: " . $version);
+    if ($o["check"]) { return 10; }
+
+    if ($o["dry-run"]) {
+        Sh.step("Tryb próbny — nic nie zostanie zmienione");
+        echo "pobranie:   " . releaseUrl($version);
+        echo "instalacja: zypper --non-interactive install " . ($o["allow-unsigned"] ? "--allow-unsigned-rpm " : "") . "<pobrany " . rpmFileName() . ">";
+        return 0;
+    }
+
+    try {
+        Sh.requireRoot();
+        Sh.require(["zypper", "rpm"]);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+    if (Suse.isTransactional()) {
+        Sh.error("system transakcyjny (MicroOS/Aeon/Kalpa) nie jest obsługiwany przez ten program");
+        return 1;
+    }
+    if (!Sh.confirm("Zainstalować Zenit Kernel " . $version . "?", false)) {
+        Sh.info("anulowano");
+        return 0;
+    }
+
+    # katalog roboczy na dysku (w /tmp, często tmpfs, RPM jądra mógłby zająć RAM)
+    Os.setEnv("TMPDIR", "/var/tmp");
+    $dir = Os.mkdtemp("zenit-kernel-updater-");
+    $code = 1;
+    try {
+        $code = downloadAndInstall($dir, $remote, $o);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+    }
+    Os.removeAll($dir);
+    if ($code !== 0) { return $code; }
+
+    Sh.success("zainstalowano Zenit Kernel " . $version);
+    if ($o["reboot"]) {
+        Sh.info("restart systemu...");
+        return Sh.interactive("systemctl", ["reboot"]);
+    }
+    Sh.warn("zrestartuj system, aby uruchomić nowe jądro");
+    return 0;
+}
+
+Os.exit(kernelUpdaterMain());
